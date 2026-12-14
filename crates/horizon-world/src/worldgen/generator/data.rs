@@ -1,4 +1,5 @@
 //! Seed-independent registry resources and their load boundary.
+use super::super::biome_source::BiomeSourceDefinition;
 use super::*;
 /// Feature resources for the FEATURES status, keyed by resource identifier.
 pub(in crate::worldgen) struct FeatureResources {
@@ -116,7 +117,10 @@ fn read_optional_bundle(
 /// prepared ones. A tag naming what is not there fails on its own, as
 /// vanilla's TagLoader leaves it out. Without packs the prepared tags must
 /// all resolve; with them (a pack's tag can also break a prepared tag that
-/// includes it), each failed tag goes into `dropped` for the log.
+/// includes it), each failed tag goes into `dropped` for the log. A tag
+/// file that does not decode, prepared or from a pack, is likewise skipped
+/// into `dropped`, naming its source and tag, instead of aborting the
+/// build: one malformed file cannot stop the remaining ones loading.
 pub(super) fn build_tags(
     raw: &Bundle,
     overrides: &WorldgenOverrides,
@@ -125,18 +129,30 @@ pub(super) fn build_tags(
     known: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, Vec<String>>, GeneratorError> {
     let mut definitions = TagDefinitions::default();
-    for (name, json) in raw {
-        definitions.apply_json(name, "vanilla", json)?;
+    for (tag, json) in raw {
+        // A malformed prepared file is skipped, not fatal, as in vanilla's
+        // `TagLoader.load`. `apply_json` decodes before applying, so a
+        // codec-rejected file leaves at most the empty tag it created and
+        // a syntax-rejected one leaves none; the no-packs unresolved check
+        // below then only sees tags other prepared tags require.
+        if let Err(e) = definitions.apply_json(tag, "vanilla", json) {
+            dropped.push(format!("{name}: tag {tag} from vanilla skipped: {e}"));
+        }
     }
+    let mut has_pack_layers = false;
     for (id, pack, json) in overrides.tags(name) {
-        definitions
-            .apply_json(id, pack, json)
-            .map_err(|e| resource(format!("{pack}: tag {id}: {e}")))?;
+        has_pack_layers = true;
+        // A malformed layer is skipped, not fatal. `apply_json` decodes the
+        // file before applying it, so a skipped `replace` layer cannot
+        // clear entries earlier layers contributed.
+        if let Err(e) = definitions.apply_json(id, pack, json) {
+            dropped.push(format!("{name}: pack {pack} tag {id} skipped: {e}"));
+        }
     }
     let built = definitions
         .build(|id, _| known(id).then(|| id.to_owned()))
         .map_err(|e| resource(format!("tags: {e:?}")))?;
-    if overrides.tags(name).next().is_none() && !built.missing.is_empty() {
+    if !has_pack_layers && !built.missing.is_empty() {
         return Err(resource(format!(
             "unresolved tag entries in {:?}",
             built.missing.keys().collect::<Vec<_>>()
@@ -190,14 +206,7 @@ impl GeneratorData {
         )?;
         let fluid_tags = match read_optional_bundle(dir, ov, "fluid_tags")? {
             Some(raw) => build_tags(&raw, ov, "fluid_tags", &mut warnings, |id| {
-                matches!(
-                    id,
-                    "minecraft:water"
-                        | "minecraft:flowing_water"
-                        | "minecraft:lava"
-                        | "minecraft:flowing_lava"
-                        | "minecraft:empty"
-                )
+                crate::fluid::FluidKind::from_name(id).is_some()
             })?,
             None => BTreeMap::new(),
         };
@@ -205,10 +214,32 @@ impl GeneratorData {
         // and the block behaviours) need only the tags: they run on threads of
         // their own while this one reads the rest. A new world's first chunks
         // wait for all of it, with the chunk workers idle.
+        // The block tables ask which templates ask their own ground, which is the class
+        // chain in the behaviours: those load first and hand the answer over, still on
+        // threads of their own.
+        let (ground_askers_tx, ground_askers_rx) = std::sync::mpsc::channel();
+        let behaviours = loading({
+            let root = dir.parent().map(Path::to_owned);
+            move || {
+                let behaviours = root
+                    .filter(|root| root.join("block-behaviours.json").exists())
+                    .and_then(|root| crate::level::Behaviours::load(registry, &root).ok())
+                    .map(Arc::new);
+                let askers = behaviours
+                    .as_deref()
+                    .map(crate::level::Behaviours::states_asking_their_ground)
+                    .unwrap_or_default();
+                let _ = ground_askers_tx.send(askers);
+                behaviours
+            }
+        })?;
         let blocks = loading({
             let (dir, tags, fluids) = (dir.join("blocks"), block_tags.clone(), fluid_tags.clone());
             move || {
-                super::super::generator_blocks::BlockBehavior::load(&dir, registry, &tags, &fluids)
+                let askers = ground_askers_rx.recv().unwrap_or_default();
+                super::super::generator_blocks::BlockBehavior::load(
+                    &dir, registry, &tags, &fluids, askers,
+                )
             }
         })?;
         let structures = loading({
@@ -227,14 +258,6 @@ impl GeneratorData {
                     )
                     .with_templates(ov.templates().clone()),
                 )))
-            }
-        })?;
-        let behaviours = loading({
-            let root = dir.parent().map(Path::to_owned);
-            move || {
-                root.filter(|root| root.join("block-behaviours.json").exists())
-                    .and_then(|root| crate::level::Behaviours::load(registry, &root).ok())
-                    .map(Arc::new)
             }
         })?;
         let tag_set = |name: &str| -> Result<BTreeSet<&str>, GeneratorError> {
@@ -422,6 +445,11 @@ impl GeneratorData {
         source_json: &str,
         source: &ResolvedBiomeSource,
     ) -> Result<Option<Arc<super::super::generator_decoration::Decoration>>, GeneratorError> {
+        // A configured mapper declares its possible additions when the level opens.
+        if matches!(source, ResolvedBiomeSource::Mapped(..)) {
+            return super::super::generator_decoration::Decoration::new(self, source)
+                .map(|decoration| decoration.map(Arc::new));
+        }
         let slot = {
             let mut cache = self.decorations.lock().unwrap_or_else(|e| e.into_inner());
             let slot = match cache.iter().position(|(k, _)| k == source_json) {
@@ -457,9 +485,11 @@ impl GeneratorData {
         )?;
         let source_json =
             preset_json["dimensions"][dimension]["generator"]["biome_source"].to_string();
-        let source = self
-            .source_catalog
-            .decode(&source_json)?
+        let definition = self.source_catalog.decode(&source_json)?;
+        if matches!(definition, BiomeSourceDefinition::Mapped(_)) {
+            return Ok(());
+        }
+        let source = definition
             .resolve(&self.presets, 0)
             .map_err(|e| resource(format!("biome source: {e}")))?;
         self.decoration_for(&source_json, &source).map(drop)
@@ -589,7 +619,7 @@ impl GeneratorData {
     pub(in crate::worldgen) fn feature_block_bindings(
         &self,
     ) -> Result<super::super::block_feature::FeatureBlockBindings<'static>, DecodeError> {
-        use super::super::block_feature::FeatureBlockBindings;
+        use super::super::block_feature::{FeatureBlockBindings, MultifaceClasses};
         let bound = match self.bound_block_tags.get() {
             Some(bound) => bound.clone(),
             None => {
@@ -597,7 +627,13 @@ impl GeneratorData {
                 self.bound_block_tags.get_or_init(|| bound).clone()
             }
         };
-        FeatureBlockBindings::with_bound_tags(self.registry, self.integers.clone(), bound)
+        let bindings =
+            FeatureBlockBindings::with_bound_tags(self.registry, self.integers.clone(), bound)?;
+        // Class answers exist only where the block behaviours were loaded.
+        Ok(match &self.behaviours {
+            Some(behaviours) => bindings.with_multiface_classes(MultifaceClasses::new(behaviours)),
+            None => bindings,
+        })
     }
 }
 

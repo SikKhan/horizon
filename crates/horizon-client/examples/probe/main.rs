@@ -19,6 +19,7 @@ mod audio_attributes_fixture;
 /// Sound-engine fakes the audio probes share.
 mod audio_common;
 mod auto_jump_probe;
+mod bitmap_advance_fixture;
 mod block_entity_anim_fixture;
 mod block_entity_render_fixture;
 mod block_entity_tickers_fixture;
@@ -40,6 +41,7 @@ mod conversion_tags_fixture;
 mod creative_mining_probe;
 mod creative_search_fixture;
 mod cushion_placement_probe;
+mod dialog_text_hover_probe;
 mod emitter_particles_probe;
 mod enchant_durability_fixture;
 mod enchanting_fixture;
@@ -109,6 +111,7 @@ mod situational_music_fixture;
 mod skin_image_fixture;
 mod sound_engine_fixture;
 mod sound_event_fixture;
+mod spawn_chunk_order_fixture;
 mod spawn_rules_fixture;
 mod sprint_probe;
 mod squid_client_probe;
@@ -137,6 +140,7 @@ probes! {
     arrow_probe,
     audio_attributes_fixture,
     auto_jump_probe,
+    bitmap_advance_fixture,
     block_entity_anim_fixture,
     block_entity_render_fixture,
     block_entity_tickers_fixture,
@@ -231,6 +235,7 @@ probes! {
     entity_sound_packet_fixture,
     sound_engine_fixture,
     sound_event_fixture,
+    spawn_chunk_order_fixture,
     spawn_rules_fixture,
     sprint_probe,
     storage_menu_fixture,
@@ -241,6 +246,7 @@ probes! {
     tooltip_display_fixture,
     text_display_fixture,
     text_display_render_fixture,
+    dialog_text_hover_probe,
     trading_fixture,
     trade_components_probe,
     trident_probe,

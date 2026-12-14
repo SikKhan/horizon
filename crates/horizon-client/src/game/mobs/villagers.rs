@@ -49,7 +49,33 @@ impl Game<'_> {
     /// `TradeWithVillager.tick` for one pair: gossip (at most once in 1200
     /// ticks for both), then surplus food and wanted wares tossed over.
     pub(super) fn villager_meet(&mut self, a: u32, b: u32) {
-        horizon_gameplay::villagers::villager_meet(self, a, b);
+        let new_gossip = horizon_gameplay::villagers::villager_meet(self, a, b);
+        // Villager.gossip: a newly heard gossip refreshes the trading
+        // player's prices (`updateSpecialPrices`) right away.
+        if new_gossip > 0 {
+            self.villager_prices_refresh(a);
+        }
+    }
+
+    /// `Villager.updateSpecialPrices` for an open menu and tracked guests.
+    fn villager_prices_refresh(&mut self, id: u32) {
+        if self
+            .station
+            .as_ref()
+            .and_then(|s| s.merchant.as_ref())
+            .is_some_and(|m| m.mob == Some(id))
+        {
+            let reputation = self.villager_reputation(id);
+            self.menu_session(|menu, env, _| {
+                if let Some(session) = menu.merchant.as_mut() {
+                    session.reputation = reputation;
+                    session.update_special_prices();
+                }
+                menu.merchant_update(env);
+                Some(true)
+            });
+        }
+        self.lan_merchant_reputation(id);
     }
 
     /// `Villager.spawnGolemIfNeeded`: when enough villagers nearby that
@@ -311,6 +337,39 @@ impl VillagerLevel for Game<'_> {
             self.with_level(|b, level, ticks| b.grow_crop(level, ticks, pos, ask.check))
         });
         (grown, ask.crop)
+    }
+    fn bonemeal_pick(&mut self, id: u32) -> Option<[i32; 3]> {
+        let at = self.mobs.iter().find(|m| m.id == id)?.position;
+        let center = [
+            at.x.floor() as i32,
+            at.y.floor() as i32,
+            at.z.floor() as i32,
+        ];
+        let facts = self.res.facts();
+        let registry = self.pack.assets.registry;
+        let mut level = crate::health::DamageLevel::of(
+            &mut self.world,
+            registry,
+            None,
+            None,
+            &crate::health::DamageHooks::NONE,
+        );
+        // The valid blocks in `UseBonemeal.pickNextTarget`'s visiting order,
+        // read before the reservoir draws from the level's random.
+        let mut valids = Vec::new();
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    let p = [center[0] + x, center[1] + y, center[2] + z];
+                    let state = level.block(p);
+                    if villager::crop_at(facts, state) && !villager::ripe_at(facts, registry, state)
+                    {
+                        valids.push(p);
+                    }
+                }
+            }
+        }
+        villager_brain::pick_bonemeal_crop_at(center, level.random(), |p| valids.contains(&p))
     }
     fn level_event(&mut self, event: horizon_world::level::LevelEvent) {
         self.level_events.push(event);
@@ -589,6 +648,10 @@ mod birth_tests {
         assert_eq!(baby.extra.age, -24000);
         assert_eq!(baby.extra.variant, 2);
         assert_eq!(baby.extra.bed, Some(BED));
+        assert!(
+            horizon_client::mobs::villager::ext(baby).is_some_and(|e| e.data_finalized),
+            "Villager.getBreedOffspring marks the child finalized"
+        );
         assert_eq!(bed_owners(game), vec![baby.id]);
         assert_eq!(game.lan_entity_events, vec![(baby.id as i32, 12)]);
     }

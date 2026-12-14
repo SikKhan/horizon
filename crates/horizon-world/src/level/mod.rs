@@ -9,6 +9,8 @@
 //! resources (`block-behaviours.json`, `gameplay-facts.json`,
 //! `block-tags.json`, `cached-collision.nbt`; see
 //! `crates/horizon-prepare`).
+//! Hot-path block tags are resolved with the tables; [`Behaviours::tag`]
+//! still looks up arbitrary tags by name.
 //!
 //! # Driving a level
 //!
@@ -99,7 +101,7 @@
 //! behaviours.use_without_item(&mut level, &mut ticks, state, block_hit, player_context);
 //! behaviours.player_destroy_block(&mut level, &mut ticks, pos, creative, correct_tool, None);
 //! // Falling-block entity landed:
-//! behaviours.falling_block_landed(&mut level, &mut ticks, landing_pos, carried_state, false);
+//! behaviours.falling_block_landed(&mut level, &mut ticks, landing_pos, carried_state, false, false);
 //! ```
 use crate::{
     dimension_type::DimensionFacts,
@@ -115,7 +117,13 @@ use horizon_core::{
 use horizon_core::{
     connection_kind::ConnectionKind, dimension::Dimension, neighbour_update::NeighbourUpdate,
 };
-use std::{collections::HashMap, io, path::Path, sync::Arc, sync::RwLock};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    io,
+    path::Path,
+    sync::Arc,
+    sync::RwLock,
+};
 
 pub use block_maps::BlockMaps;
 pub mod classes;
@@ -126,6 +134,7 @@ pub mod ticks;
 mod block_maps;
 mod bonemeal;
 mod buckets;
+pub mod change_cause;
 mod creaking;
 mod falling;
 mod feature_world;
@@ -307,6 +316,8 @@ pub struct GameRules {
     /// `fire_spread_radius_around_player`: -1 spreads everywhere.
     pub fire_spread_radius_around_player: i32,
     pub spread_vines: bool,
+    /// `tnt_explodes`: off, `TntBlock.prime` lights no fuse.
+    pub tnt_explodes: bool,
 }
 impl Default for GameRules {
     fn default() -> Self {
@@ -321,6 +332,7 @@ impl Default for GameRules {
             spawn_monsters: true,
             fire_spread_radius_around_player: 128,
             spread_vines: true,
+            tnt_explodes: true,
         }
     }
 }
@@ -399,9 +411,11 @@ pub enum LevelEvent {
         state: BlockStateId,
         feature: Arc<str>,
     },
-    /// `TntBlock.prime`: spawn primed TNT pushed along `rot` (radians, drawn
-    /// from the level random by `new PrimedTnt`). The primed sound and game
-    /// event follow as their own events; the caller removes the block.
+    /// `TntBlock.prime`: spawn primed TNT at `pos`, pushed along `rot`
+    /// (radians, drawn from the level random by `new PrimedTnt` as the prime
+    /// happens, after the rule check). The primed sound and
+    /// game event follow as their own events. Only a prime that succeeded is
+    /// announced; each caller removes the block as vanilla's does.
     PrimeTnt { pos: BlockPos, rot: f64 },
     /// Block-entity or entity side effects the caller implements: `"dispense"`
     /// (dispenser/dropper/crafter scheduled tick), `"brushable"` (a suspicious
@@ -438,6 +452,24 @@ pub enum LevelEvent {
         pos: BlockPos,
         event: &'static str,
         state: Option<BlockStateId>,
+        /// Vanilla posts it with no source entity even while a player acts: a
+        /// neighbour or shape update (`NoteBlock.neighborChanged`'s
+        /// `playNote(null, …)`, `DoorBlock.neighborChanged`'s
+        /// `gameEvent(null, …)`), `onPlace`, `Level.destroyBlock` without an
+        /// entity, `TntBlock.prime` without one. The caller then names no
+        /// actor, so a shrieker or warden blames nobody. False: the method
+        /// that acts for the entity posts it (`LeverBlock.pull`'s
+        /// `gameEvent(player, …)`), and the caller names its actor.
+        sourceless: bool,
+    },
+    /// `Level.sendParticles` of one `TrailParticleOption` from the block's
+    /// centre (`Vec3.atCenterOf(pos)`) towards `target`, drawn for `duration`
+    /// ticks in `color` (RGB).
+    TrailParticle {
+        pos: BlockPos,
+        target: [f64; 3],
+        color: u32,
+        duration: i32,
     },
 }
 
@@ -461,12 +493,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         vanilla
     }
-
     /// `WorldBorder.isWithinBounds(BlockPos)` for block movement.
     fn within_world_border(&self, _pos: BlockPos) -> bool {
         true
     }
-
     /// Whether a hopper may pick up this dropped item stack. The default allows.
     fn allow_hopper_pickup_item(&self, _pos: BlockPos, _item: &str, _count: u32) -> bool {
         true
@@ -550,6 +580,9 @@ pub trait LevelAccess: BlockEntityNeighbors {
         true
     }
     fn observe_sponge_absorb(&self, _pos: BlockPos) {}
+    /// A feature grew from `source` (a sapling or a fungus) and changed `placed`, in order. The
+    /// blocks are already in the world; nothing is answered. Asked only when the feature placed.
+    fn structure_grow(&self, _source: BlockPos, _placed: &[[i32; 3]]) {}
     fn allow_block_fade(&self, _pos: BlockPos, _from: BlockStateId, _to: BlockStateId) -> bool {
         true
     }
@@ -711,6 +744,21 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _ticks: &mut Ticks,
         _pos: BlockPos,
         _state: &mut BlockStateId,
+        _handled: &mut bool,
+    ) {
+    }
+    /// `BlockBehaviour.onPlace` from `LevelChunk.setBlockState` on a server, before the placed
+    /// block's own `onPlace` runs. The level may change blocks (`Behaviours::set_block` with
+    /// `ticks`); setting `handled` skips the block's own `onPlace`. A level that changed the block
+    /// without setting `handled` must put the block's state as it is now in `state`: the block's
+    /// own `onPlace` then runs only if it is still the placed block. The default does nothing.
+    fn before_on_place(
+        &mut self,
+        _ticks: &mut Ticks,
+        _pos: BlockPos,
+        _state: &mut BlockStateId,
+        _old: BlockStateId,
+        _moved: bool,
         _handled: &mut bool,
     ) {
     }
@@ -928,6 +976,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn before_smoke_source(&self, _state: BlockStateId, _smoke: &mut Option<bool>) {}
     /// `getBlockState`. Unloaded or out-of-bounds positions read as air.
     fn block_state(&self, pos: BlockPos) -> BlockStateId;
+    /// The six cardinal neighbour block states of `pos` in [`Direction::ALL`] order.
+    fn cardinal_blocks(&self, pos: BlockPos) -> [BlockStateId; 6] {
+        Direction::ALL.map(|d| self.block_state(update::rel(pos, d)))
+    }
     /// Storage write (`LevelChunkSection.setBlockState`). Returns the previous
     /// state, or None when nothing could be stored (unloaded chunk).
     fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId>;
@@ -1329,6 +1381,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn shulker_is_closed(&self, _pos: BlockPos) -> Option<bool> {
         None
     }
+    /// The current lid progress used by the box's collision shape.
+    fn shulker_lid_progress(&self, _pos: BlockPos) -> Option<f32> {
+        None
+    }
     /// Load saved block-entity data into the block entity of the block just
     /// placed at `pos` (`BlockEntity.loadWithComponents`): a bee nest a grown
     /// tree placed gets its bees. Levels without block entities drop it.
@@ -1366,6 +1422,31 @@ pub trait GameplayStateSource {
     fn sound_id(&self, name: &str) -> &str;
 }
 
+/// Named hot-path tags, resolved from `all_tags` on either load path.
+/// Missing tags stay absent rather than being replaced with empty sets.
+struct HotTags {
+    fire: Option<Arc<data::BlockSet>>,
+    lava_fire_spread: Option<Arc<data::BlockSet>>,
+    all_hanging_signs: Option<Arc<data::BlockSet>>,
+    wall_hanging_signs: Option<Arc<data::BlockSet>>,
+    speleothems: Option<Arc<data::BlockSet>>,
+    nether_portal_frame: Option<Arc<data::BlockSet>>,
+}
+
+impl HotTags {
+    fn resolve(all_tags: &HashMap<String, Arc<data::BlockSet>>) -> Self {
+        let tag = |name| all_tags.get(name).cloned();
+        Self {
+            fire: tag("minecraft:fire"),
+            lava_fire_spread: tag("minecraft:blocks_lava_fire_spread"),
+            all_hanging_signs: tag("minecraft:all_hanging_signs"),
+            wall_hanging_signs: tag("minecraft:wall_hanging_signs"),
+            speleothems: tag("minecraft:speleothems"),
+            nether_portal_frame: tag("minecraft:nether_portal_frame"),
+        }
+    }
+}
+
 /// Immutable vanilla block-behaviour tables. Build once with [`Behaviours::load`].
 pub struct Behaviours {
     pub table: StateTable,
@@ -1373,6 +1454,7 @@ pub struct Behaviours {
     pub named: Named,
     pub tags: Tags,
     all_tags: HashMap<String, Arc<data::BlockSet>>,
+    hot_tags: HotTags,
     facts: Vec<StateFacts>,
     shapes: Vec<VoxelShape>,
     shape_info: Vec<data::ShapeInfo>,
@@ -1380,6 +1462,10 @@ pub struct Behaviours {
     fluid_definitions: HashMap<String, crate::fluid_definitions::FluidDefinition>,
     blocks: Vec<BlockData>,
     items: HashMap<String, ItemBinding>,
+    /// Item tags (`data/minecraft/tags/item`), by tag id, for the
+    /// `ItemStack.is(TagKey)` checks block behaviour makes (the statue's
+    /// `#minecraft:axes`).
+    pub(crate) item_tags: HashMap<String, HashSet<String>>,
     potted_by_content: HashMap<BlockId, BlockId>,
     liquid_blocks: FluidBlockBindings,
     /// Uncached (position- or block-entity-dependent) collision shapes.
@@ -1437,8 +1523,26 @@ impl Behaviours {
     pub fn block(&self, state: BlockStateId) -> BlockId {
         self.table.block(state)
     }
+    /// The states whose own block template asks the ground it stands on: the live game
+    /// dispatches that ask on `Class::Vegetation` (`Sim::can_survive`, then
+    /// `Sim::may_place_on`, `survive.rs`), whose `canSurvive` asks the soil's parts and
+    /// then the plant's. A block whose chain holds no such class never asks, whatever
+    /// stands under it, so only these states reach a survival table's ground hooks
+    /// (#17943).
+    pub fn states_asking_their_ground(&self) -> BTreeSet<BlockStateId> {
+        (0..self.table.state_count())
+            .map(|id| BlockStateId(id as u32))
+            .filter(|state| self.data(*state).is(classes::Class::Vegetation))
+            .collect()
+    }
     pub fn item_binding(&self, item: &str) -> Option<&ItemBinding> {
         self.items.get(item)
+    }
+    /// `ItemStack.is(..)` against the loaded item tags.
+    pub(crate) fn item_in_tag(&self, tag: &str, item: &str) -> bool {
+        self.item_tags
+            .get(tag)
+            .is_some_and(|members| members.contains(item))
     }
     /// FlowerPotBlock.POTTED_BY_CONTENT: the potted flower pot block that
     /// holds plant, if any.
@@ -2113,8 +2217,6 @@ mod dimension_key_tests {
         assert_eq!(vanilla_sea_level(custom), 63);
     }
 }
-
 #[cfg(test)]
 mod block_entity_neighbor_tests;
-
 mod piston_reactions;

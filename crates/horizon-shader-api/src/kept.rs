@@ -4,7 +4,7 @@ use crate::manifest::{POST_SCALES, Stage};
 use serde::Deserialize;
 
 /// `[[resource]]` entries a pack may declare.
-pub const MAX_RESOURCES: usize = 8;
+pub const MAX_RESOURCES: usize = 16;
 /// `[[before_world]]` entries a pack may declare.
 pub const MAX_BEFORE_WORLD: usize = 4;
 /// `[[post]]` entries with `compute = true` a pack may declare.
@@ -255,7 +255,11 @@ fn keep(value: &str) -> Result<Keep, String> {
     }
 }
 
-fn resource(r: RawResource, ray_tracing: bool, motion: bool) -> Result<Resource, String> {
+fn resource(
+    r: RawResource,
+    ray_tracing: Option<&crate::manifest::RayTracing>,
+    motion: bool,
+) -> Result<Resource, String> {
     let name = &r.name;
     let previous = format!("{name}_previous");
     // WGSL's own functions and types too: a global by such a name hides them from the prelude.
@@ -492,7 +496,7 @@ pub(crate) fn check(
     raw: Vec<RawResource>,
     before_world: Vec<Stage>,
     post: &[Stage],
-    ray_tracing: bool,
+    ray_tracing: Option<&crate::manifest::RayTracing>,
     motion: bool,
     resets: Vec<(String, String)>,
 ) -> Result<Kept, String> {

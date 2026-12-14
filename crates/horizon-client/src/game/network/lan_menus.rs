@@ -22,6 +22,59 @@ pub(in crate::game) struct GuestMenus {
     /// The storage a mod backed its open menu's slots with (`player_back_mod_menu_slots`);
     /// None for every menu no mod backed.
     pub(in crate::game) slot_places: Option<super::native_menu_places::MenuSlotPlaces>,
+    /// The crafting table or workstation a mod opened with no block
+    /// (game/modding/native_stations.rs); None for every other menu.
+    pub(in crate::game) portable: Option<super::native_stations::PortableStation>,
+    /// The guest's crafting table or workstation is asking the mods, while a mod opens one with
+    /// no block or it takes a click: those hooks (`prepare_item_craft`...) can't open another,
+    /// which would take this one's place and lose its inputs.
+    pub(in crate::game) station_busy: bool,
+}
+
+impl GuestMenus {
+    pub(super) fn quick_craft_slots(&self, window: i32) -> &[usize] {
+        if window == 0 {
+            return self
+                .crafting
+                .inventory
+                .as_deref()
+                .map_or(&[], |menu| menu.quick_craft_slots());
+        }
+        if let Some((_, menu)) = self.crafting.machine.as_ref().filter(|m| m.0 == window) {
+            return menu.quick_craft_slots();
+        }
+        if let Some((_, _, menu, _)) = self.crafting.table.as_ref().filter(|m| m.0 == window) {
+            return menu.quick_craft_slots();
+        }
+        self.station
+            .as_ref()
+            .filter(|m| m.window == window)
+            .map_or(&[], |station| station.menu.quick_craft_slots())
+    }
+
+    pub(super) fn reset_quick_craft(&mut self, window: i32) {
+        if window == 0 {
+            if let Some(menu) = self.crafting.inventory.as_mut() {
+                menu.reset_quick_craft();
+            }
+        } else if self
+            .crafting
+            .machine
+            .as_ref()
+            .is_some_and(|m| m.0 == window)
+        {
+            self.crafting
+                .machine
+                .as_mut()
+                .unwrap()
+                .1
+                .reset_quick_craft();
+        } else if self.crafting.table.as_ref().is_some_and(|m| m.0 == window) {
+            self.crafting.table.as_mut().unwrap().2.reset_quick_craft();
+        } else if self.station.as_ref().is_some_and(|m| m.window == window) {
+            self.station.as_mut().unwrap().menu.reset_quick_craft();
+        }
+    }
 }
 
 impl LanHost {

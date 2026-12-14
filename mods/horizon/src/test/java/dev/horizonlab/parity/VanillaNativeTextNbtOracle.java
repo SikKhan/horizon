@@ -29,7 +29,8 @@ public final class VanillaNativeTextNbtOracle {
                 } else {
                     var pages = new ArrayList<Integer>();
                     pages(result.get(), pages);
-                    out.write("ok " + pages.toString().replace(" ", "") + "\n");
+                    var encoded = ComponentSerialization.CODEC.encodeStart(NbtOps.INSTANCE, result.get()).getOrThrow();
+                    out.write("ok " + pages.toString().replace(" ", "") + "\t" + encoded + "\n");
                 }
             }
         }

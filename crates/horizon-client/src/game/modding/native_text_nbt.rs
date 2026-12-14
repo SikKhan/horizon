@@ -35,7 +35,7 @@ fn component_to_nbt(component: &serde_json::Value) -> Result<Tag, TextFormError>
 }
 
 /// The text as item components store it. The JSON between the text and its NBT has no tag widths
-/// or typed arrays, so a custom click's payload is not read back from it: its slot is replaced
+/// or typed arrays, so opaque event payloads are not read back from it: each slot is replaced
 /// by the tag the mod gave, exactly.
 fn text_nbt(text: &Text) -> Result<Tag, TextFormError> {
     let (component, payloads) = api_text::component_with_payload_slots(text)?;
@@ -120,6 +120,33 @@ mod tests {
                     pages(child, out);
                 }
             }
+            let (expected_status, expected_nbt) =
+                expected.split_once('\t').unwrap_or((expected, ""));
+            if source.contains("action:'custom'")
+                || source.contains("action:'show_dialog'")
+                || source.contains("action:'show_item'")
+            {
+                let text = text
+                    .as_ref()
+                    .expect("vanilla payload case must be accepted");
+                let (vanilla, used) = horizon_core::nbt::parse_snbt(expected_nbt).unwrap();
+                assert_eq!(used, expected_nbt.len());
+                let actual = text_nbt(text).unwrap();
+                let (event, field) = if source.contains("action:'custom'") {
+                    ("click_event", "payload")
+                } else if source.contains("action:'show_dialog'") {
+                    ("click_event", "dialog")
+                } else {
+                    ("hover_event", "components")
+                };
+                let payload =
+                    |tag: &Tag| tag.get(event).and_then(|event| event.get(field)).cloned();
+                assert!(
+                    payload(&vanilla).is_some(),
+                    "vanilla omitted {event}.{field}: {source}"
+                );
+                assert_eq!(payload(&actual), payload(&vanilla), "{source}");
+            }
             let actual = match text {
                 None => "reject".to_owned(),
                 Some(text) => {
@@ -129,7 +156,29 @@ mod tests {
                     format!("ok {found}")
                 }
             };
-            assert_eq!(actual, expected, "{source}");
+            assert_eq!(actual, expected_status, "{source}");
+        }
+    }
+
+    #[test]
+    fn change_page_nbt_numbers_follow_java_int_value() {
+        let registries = Registries::default();
+        for page in [
+            Tag::Double(3.0e9_f64.to_bits()),
+            Tag::Float(f32::INFINITY.to_bits()),
+        ] {
+            let tag = Tag::compound([
+                ("text", Tag::String("x".into())),
+                (
+                    "click_event",
+                    Tag::compound([
+                        ("action", Tag::String("change_page".into())),
+                        ("page", page),
+                    ]),
+                ),
+            ]);
+            let text = read_text_nbt(&tag, &registries).unwrap().unwrap();
+            assert_eq!(text.style.click, Some(TextClick::ChangePage(i32::MAX)));
         }
     }
 
@@ -399,11 +448,11 @@ mod tests {
             );
             assert_eq!(host.text_from_nbt(&Tag::Int(1)), Ok(None));
             stack.set_display(host, Some(&name), &lore).unwrap();
-            assert_eq!(stack.display_name(host), Ok(Some(name)));
-            assert_eq!(stack.lore(host), Ok(lore.to_vec()));
+            assert_eq!(stack.display_name(host), Some(name));
+            assert_eq!(stack.lore(host), lore.to_vec());
             stack.set_display(host, None, &[]).unwrap();
-            assert_eq!(stack.display_name(host), Ok(None));
-            assert_eq!(stack.lore(host), Ok(vec![]));
+            assert_eq!(stack.display_name(host), None);
+            assert!(stack.lore(host).is_empty());
         });
     }
 }

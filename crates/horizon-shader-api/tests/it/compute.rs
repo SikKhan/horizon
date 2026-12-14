@@ -286,28 +286,30 @@ fn each_pass_declares_what_it_lists() {
     };
     let before = prelude(StageKind::BeforeWorld, "cache_update.wgsl");
     assert!(
-        before.contains("@group(3) @binding(64) var<storage, read_write> cache: array<vec4<u32>>;")
+        before.contains("@group(3) @binding(96) var<storage, read_write> cache: array<vec4<u32>>;")
     );
     assert!(!before.contains("ray_length") && !before.contains("scene_color"));
     let ray = prelude(StageKind::Compute, "ray_length.wgsl");
     assert!(
-        ray.contains("@group(3) @binding(68) var ray_length: texture_storage_2d<r32float, write>;")
+        ray.contains(
+            "@group(3) @binding(100) var ray_length: texture_storage_2d<r32float, write>;"
+        )
     );
     assert!(!ray.contains("cache") && !ray.contains("PostInput"));
     let denoise = prelude(StageKind::Post, "denoise.wgsl");
     for line in [
-        "@group(3) @binding(64) var<storage, read> cache: array<vec4<u32>>;",
-        "@group(3) @binding(67) var exposure_previous: texture_2d<f32>;",
-        "@group(3) @binding(68) var ray_length: texture_2d<f32>;",
-        "@group(3) @binding(69) var ray_length_previous: texture_2d<f32>;",
-        "@group(3) @binding(71) var radiance_previous: texture_2d<f32>;",
+        "@group(3) @binding(96) var<storage, read> cache: array<vec4<u32>>;",
+        "@group(3) @binding(99) var exposure_previous: texture_2d<f32>;",
+        "@group(3) @binding(100) var ray_length: texture_2d<f32>;",
+        "@group(3) @binding(101) var ray_length_previous: texture_2d<f32>;",
+        "@group(3) @binding(103) var radiance_previous: texture_2d<f32>;",
     ] {
         assert!(denoise.contains(line), "{line}");
     }
     // Its output is its attachment, not a texture it reads.
     assert!(!denoise.contains("var radiance:"));
     let light = prelude(StageKind::Post, "light.wgsl");
-    assert!(light.contains("@group(3) @binding(70) var radiance: texture_2d<f32>;"));
+    assert!(light.contains("@group(3) @binding(102) var radiance: texture_2d<f32>;"));
 }
 
 /// What a runtime builds its layouts from, `kept_bindings`, is what each pass's module declares:
@@ -564,11 +566,16 @@ fn pass_counts_are_bounded() {
         &computes(9),
         "9 compute [[post]] entries; a pack may have 8",
     );
-    // Compute entries don't count against the 12 post passes.
-    let passes = (0..12)
-        .map(|i| format!("[[post]]\nfile = \"p{i}.wgsl\"\n"))
-        .collect::<String>();
-    Manifest::parse(&format!("{HEAD}{}{passes}", computes(8))).unwrap();
+    // Compute entries don't count against the 40 post passes: 40 raster passes and 8 compute
+    // entries read, a 41st raster pass is refused.
+    let passes = |n: usize| {
+        (0..n)
+            .map(|i| format!("[[post]]\nfile = \"p{i}.wgsl\"\n"))
+            .collect::<String>()
+    };
+    Manifest::parse(&format!("{HEAD}{}{}", computes(8), passes(40))).unwrap();
+    let e = Manifest::parse(&format!("{HEAD}{}{}", computes(8), passes(41))).unwrap_err();
+    assert!(e.contains("41 post passes; a pack may chain 40"), "{e}");
 }
 
 #[test]
@@ -779,11 +786,11 @@ fn integer_texture(format: &str) {
         let c = compose(&p, kind, file);
         c.text[c.parts[0].1.clone()].to_owned()
     };
-    let written = format!("@group(3) @binding(64) var ints: texture_storage_2d<{format}, write>;");
+    let written = format!("@group(3) @binding(96) var ints: texture_storage_2d<{format}, write>;");
     assert!(prelude(StageKind::Compute, "c.wgsl").contains(&written));
     let last = prelude(StageKind::Post, "last.wgsl");
-    assert!(last.contains("@group(3) @binding(64) var ints: texture_2d<u32>;"));
-    assert!(last.contains("@group(3) @binding(65) var ints_previous: texture_2d<u32>;"));
+    assert!(last.contains("@group(3) @binding(96) var ints: texture_2d<u32>;"));
+    assert!(last.contains("@group(3) @binding(97) var ints_previous: texture_2d<u32>;"));
 }
 
 /// `[[before_world]]` dispatches are capped as compute `[[post]]` ones are, and count toward the
@@ -875,6 +882,30 @@ fn compute_files_that_trace_are_built_against_the_scene() {
             assert_eq!(scene.contains("ray_query"), traced, "{kind:?}");
             assert_eq!(stub.contains("fn trace("), traced, "{kind:?}");
         }
+    }
+}
+
+/// With `[ray_tracing] lights = true`, a `[[before_world]]` pass and a compute `[[post]]` pass
+/// that name the light functions, and no trace function, are built against the scene with the
+/// light sources (binding 80); the pass of the same pack that names none is built without them.
+#[test]
+fn compute_files_that_name_the_light_sources_get_them() {
+    let counts = "fn compute(input: ComputeInput) {\n    \
+                  if input.in_bounds { hits[input.cell.x] = f32(ray_light_count()); }\n}\n";
+    let near = "fn compute(input: ComputeInput) {\n    \
+                let n = ray_lights_near(vec3<f32>(hits[0]));\n    \
+                let l: RayLight = ray_light(ray_light_at(n.x));\n    \
+                _ = l.position * l.level + l.color * f32(l.material + n.y);\n}\n";
+    let manifest = TRACING.replace("[ray_tracing]\n", "[ray_tracing]\nlights = true\n");
+    let files = [("w.wgsl", counts), ("c.wgsl", near), ("last.wgsl", PICTURE)];
+    let report = check(&pack(&format!("{manifest}{LAST}"), &files)).unwrap();
+    for (kind, lights) in [
+        (StageKind::BeforeWorld, true),
+        (StageKind::Compute, true),
+        (StageKind::Post, false),
+    ] {
+        let stage = report.stages.iter().find(|s| s.kind == kind).unwrap();
+        assert_eq!(stage.traces_lights(), lights, "{kind:?}");
     }
 }
 

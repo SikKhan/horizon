@@ -30,7 +30,7 @@ impl Renderer {
         let lights_changed = if mesh.lights.is_empty() {
             self.light_blocks.remove(&key).is_some()
         } else {
-            let old = self.light_blocks.insert(key, mesh.lights.to_vec());
+            let old = self.light_blocks.insert(key, mesh.lights.into());
             old.as_deref() != Some(mesh.lights)
         };
         if lights_changed {
@@ -39,10 +39,8 @@ impl Renderer {
         if !self.lod_retiring.is_empty() {
             self.lod_retiring.remove(&key);
         }
-        if mesh.translucent && !self.sections.contains(key) {
-            // New translucent terrain, not an edit's remesh: large pages wait for it.
-            self.shrink_gate.wait(Instant::now(), SHRINK_SETTLE);
-        }
+        let was_resident = self.sections.contains(key);
+        self.shrink_gate.mesh_arrived(Instant::now(), was_resident);
         let fading = match self.sections.find(key) {
             Some(old) => old.fading,
             None if !self.lods.is_empty() => {
